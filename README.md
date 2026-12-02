@@ -30,21 +30,31 @@ same input write byte-identical outputs.
    constraint propagation for nonograms. Propagation is incremental:
    only lines holding a cell that just changed are re-solved, so a
    trial that fixes one cell costs a small cascade, not a fresh pass.
-2. **Probing.** When propagation stalls, a full probing sweep tries
-   every unknown cell both ways, most constrained lines first. A value
-   that contradicts forces the other one. The sweep stops early once
-   it has forced a batch of cells, then the loop re-propagates and
-   sweeps again with a fresh order.
+   The line solver was cross-checked against brute force on 3,000
+   random lines (forced cells, placement counts and enumerations all
+   agree).
+2. **Probing.** When propagation stalls, a probing sweep tries unknown
+   cells both ways, most constrained lines first. A value that
+   contradicts forces the other one. On a small puzzle the sweep
+   covers every unknown cell; on a large one it covers only the
+   unknown cells of the eight most constrained lines, where a
+   contradiction is most likely. The sweep stops early once it has
+   forced a batch of cells, then the loop re-propagates and sweeps
+   again with a fresh order.
 3. **Search.** Only when a whole sweep forces nothing does the search
    branch: on the consistent placements of the most constrained line
    when there are few enough to enumerate (placements that contradict
-   are dropped, a single survivor is forced), otherwise on one of its
-   unknown cells, filled first.
-4. **Deterministic work budget.** The search is cut off by a counter
-   of line solves, never by the wall clock. A puzzle that exhausts its
-   budget still gets a format-valid answer (its propagated grid with
-   the remaining unknowns left empty), so every instance is always
-   answered in the stated format.
+   are dropped, a single survivor is forced), otherwise on the line's
+   unknown cell whose fill probability — from a forward/backward
+   counting pass over its clues — is farthest from a coin flip,
+   trying its likelier value first.
+4. **Deterministic work budget.** The search is cut off by a counter of
+   line solves, never by the wall clock. One budget is shared across
+   the whole set, so the run stays well inside the 60-second wall even
+   if the drawn set is harder than the practice set. A puzzle that
+   exhausts its budget still gets a format-valid answer (its
+   propagated grid with the remaining unknowns left empty), so every
+   instance is always answered in the stated format.
 
 ## Files
 
@@ -79,6 +89,15 @@ This writes `path/to/out/i001/solution.txt` … `i010/solution.txt`.
 | i009 | 65×69 | not solved within budget |
 | i010 | 65×68 | not solved within budget |
 
-Practice score: **600,000 / 1,000,000** (6 of 10 instances), in about
-42 seconds for the whole set on this machine — the four unsolved
-instances spend their full work budgets without finding a grid.
+Practice score: **600,000 / 1,000,000** (6 of 10 instances, all 10
+answered in format), in about 19 seconds for the whole set — roughly
+a third of the 60-second wall budget. The house baseline
+(line-guess 1.0.0, run the same way on the practice set) scores
+**200,000** (2 of 10), so this entry beats it by 400,000 points.
+
+The four 60–70 puzzles resist this approach: line solving alone
+determines almost none of their cells (0–34 of ~4,000 from scratch),
+and single-cell probing almost never contradicts on them — even a
+2,000,000 line-solve budget (61 seconds on one puzzle) did not solve
+i007. Cracking them would need a stronger search (for example clause
+learning, or a stochastic local search), not a larger budget.

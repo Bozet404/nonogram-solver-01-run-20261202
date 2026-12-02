@@ -15,20 +15,29 @@
 //      incremental: only lines holding a cell that just changed are
 //      re-solved, so a trial that fixes one cell costs a small cascade,
 //      not a whole fresh pass.
-//   2. Probing and search. When propagation stalls, a full probing
-//      sweep tries every unknown cell both ways, most constrained
-//      lines first: a value that contradicts forces the other one.
-//      The sweep stops early once it has forced a batch of cells,
-//      then re-propagates and sweeps again. Only when a whole sweep
-//      forces nothing does the search branch, on the placements of
-//      the most constrained line when there are few enough to
-//      enumerate, else on one of its unknown cells, filled first.
-//   3. Deterministic work budget. The search is cut off by a counter of
+//   2. Probing. When propagation stalls, a probing sweep tries
+//      unknown cells both ways, most constrained lines first: a value
+//      that contradicts forces the other one. On a small puzzle the
+//      sweep covers every unknown cell; on a large one it covers only
+//      the unknown cells of the eight most constrained lines, where a
+//      contradiction is most likely. The sweep stops early once it has
+//      forced a batch of cells, then the loop re-propagates and sweeps
+//      again with a fresh order.
+//   3. Search. Only when a whole sweep forces nothing does the search
+//      branch: on the consistent placements of the most constrained
+//      line when there are few enough to enumerate (placements that
+//      contradict are dropped, a single survivor is forced), otherwise
+//      on the line's unknown cell whose fill probability -- from a
+//      forward/backward counting pass over its clues -- is farthest from
+//      a coin flip, trying its likelier value first.
+//   4. Deterministic work budget. The search is cut off by a counter of
 //      line solves, never by the wall clock, so two runs on the same
-//      input write byte-identical outputs. A puzzle that exhausts its
-//      budget still gets a format-valid answer (its propagated grid
-//      with the remaining unknowns left empty), so every instance is
-//      always answered in the stated format.
+//      input write byte-identical outputs. One budget is shared across
+//      the whole set, so the run stays well inside the 60-second wall
+//      even if the drawn set is harder than the practice set. A puzzle
+//      that exhausts its budget still gets a format-valid answer (its
+//      propagated grid with the remaining unknowns left empty), so
+//      every instance is always answered in the stated format.
 //
 // Only Node's built-in modules are used; nothing is installed and no
 // network, clock, environment variable or file outside /input and
@@ -237,8 +246,7 @@ function solveLine(n, clues, known) {
 
 // Counts the consistent placements of one line, capped at COUNT_CAP + 1,
 // by the same forward recurrence. Used to pick the line to branch on.
-function countPlacements(n, clues, known) {
-  const k = clues.length;
+function countPlacements(n, clues, known) {  const k = clues.length;
   ensureScratch(n, k);
   const { cnt, badFill } = scratch;
   const stride = k + 1;
@@ -265,6 +273,81 @@ function countPlacements(n, clues, known) {
     }
   }
   return cnt[n * stride + k];
+}
+
+// For each cell of one line, the share of the line's consistent
+// placements in which the cell is filled (0 to 1), from a forward and
+// a backward counting pass. A heuristic only: it guides which cell to
+// branch on, never whether a placement is valid. Counts are doubles;
+// placement counts here stay far below 1e308, so no capping is needed.
+function lineMarginals(n, clues, known) {
+  const k = clues.length;
+  ensureScratch(n, k);
+  const { badFill } = scratch;
+  const stride = k + 1;
+  badFill[0] = 0;
+  for (let i = 0; i < n; i++) badFill[i + 1] = badFill[i] + (known[i] === EMPTY ? 1 : 0);
+  const fillable = (a, b) => badFill[b] - badFill[a] === 0;
+  // fwd[i][j]: ways to place the first j blocks in the first i cells.
+  const fwd = new Float64Array((n + 1) * stride);
+  fwd[0] = 1;
+  for (let i = 1; i <= n; i++) {
+    fwd[i * stride] = known[i - 1] !== FILLED ? fwd[(i - 1) * stride] : 0;
+  }
+  for (let j = 1; j <= k; j++) {
+    const c = clues[j - 1];
+    for (let i = 1; i <= n; i++) {
+      let v = known[i - 1] !== FILLED ? fwd[(i - 1) * stride + j] : 0;
+      if (i >= c && fillable(i - c, i)) {
+        let add = 0;
+        if (i - c === 0) add = j === 1 ? 1 : 0;
+        else if (known[i - c - 1] !== FILLED) add = fwd[(i - c - 1) * stride + j - 1];
+        v += add;
+      }
+      fwd[i * stride + j] = v;
+    }
+  }
+  // bwd[i][j]: ways to place the last j blocks in the cells from i on.
+  const bwd = new Float64Array((n + 1) * stride);
+  bwd[n * stride] = 1;
+  for (let i = n - 1; i >= 0; i--) {
+    bwd[i * stride] = known[i] !== FILLED ? bwd[(i + 1) * stride] : 0;
+  }
+  for (let j = 1; j <= k; j++) {
+    const c = clues[k - j];
+    for (let i = n - 1; i >= 0; i--) {
+      let v = known[i] !== FILLED ? bwd[(i + 1) * stride + j] : 0;
+      if (i + c <= n && fillable(i, i + c)) {
+        let add = 0;
+        if (i + c === n) add = j === 1 ? 1 : 0;
+        else if (known[i + c] !== FILLED) add = bwd[(i + c + 1) * stride + j - 1];
+        v += add;
+      }
+      bwd[i * stride + j] = v;
+    }
+  }
+  const total = fwd[n * stride + k];
+  const marg = new Float64Array(n);
+  if (total === 0) return marg;
+  for (let b = 0; b < k; b++) {
+    const c = clues[b];
+    for (let s = 0; s + c <= n; s++) {
+      if (!fillable(s, s + c)) continue;
+      let before;
+      if (s === 0) before = b === 0 ? 1 : 0;
+      else if (known[s - 1] === FILLED) continue;
+      else before = fwd[(s - 1) * stride + b];
+      let after;
+      if (s + c === n) after = b === k - 1 ? 1 : 0;
+      else if (known[s + c] === FILLED) continue;
+      else after = bwd[(s + c + 1) * stride + k - b - 1];
+      const w = before * after;
+      if (w === 0) continue;
+      for (let p = s; p < s + c; p++) marg[p] += w;
+    }
+  }
+  for (let p = 0; p < n; p++) marg[p] /= total;
+  return marg;
 }
 
 // Enumerates every placement of the line's blocks that agrees with the
@@ -450,13 +533,19 @@ function search(grid, W, H, rows, cols, dirtyRows, dirtyCols, depth) {
     if (st === 1) return g;
     if (depth >= MAX_DEPTH || budget.used >= budget.limit) return null;
 
-    // ---- Full probing sweep. ----
-    // Try every unknown cell both ways, most constrained lines first.
-    // A value that contradicts forces the other one, and the forcing
-    // is sound: the grid only ever gains forced cells, so a
-    // contradiction found under it stays a contradiction. The sweep
-    // stops early once it has forced a batch of cells, then the loop
+    // ---- Probing sweep. ----
+    // Try unknown cells both ways, most constrained lines first. A
+    // value that contradicts forces the other one, and the forcing is
+    // sound: the grid only ever gains forced cells, so a contradiction
+    // found under it stays a contradiction. The sweep stops early
+    // once it has forced a batch of cells, then the loop
     // re-propagates and sweeps again with a fresh order.
+    //
+    // On a small puzzle the sweep covers every unknown cell. On a
+    // large one (over 2,500 cells) a full sweep costs thousands of
+    // trial propagations while almost never contradicting, so the
+    // sweep covers only the unknown cells of the eight most
+    // constrained lines, where a contradiction is most likely.
     const rowUnknown = new Int32Array(H);
     const colUnknown = new Int32Array(W);
     for (let r = 0; r < H; r++) {
@@ -465,12 +554,39 @@ function search(grid, W, H, rows, cols, dirtyRows, dirtyCols, depth) {
       }
     }
     const cells = [];
-    for (let i = 0; i < W * H; i++) {
-      if (g[i] === UNKNOWN) {
-        const r = (i / W) | 0;
-        const c = i % W;
-        const tight = rowUnknown[r] < colUnknown[c] ? rowUnknown[r] : colUnknown[c];
-        cells.push([tight, i]);
+    if (W * H <= 2500) {
+      for (let i = 0; i < W * H; i++) {
+        if (g[i] === UNKNOWN) {
+          const r = (i / W) | 0;
+          const c = i % W;
+          const tight = rowUnknown[r] < colUnknown[c] ? rowUnknown[r] : colUnknown[c];
+          cells.push([tight, i]);
+        }
+      }
+    } else {
+      const lineStats = [];
+      for (let r = 0; r < H; r++) if (rowUnknown[r] > 0) lineStats.push([rowUnknown[r], true, r]);
+      for (let c = 0; c < W; c++) if (colUnknown[c] > 0) lineStats.push([colUnknown[c], false, c]);
+      lineStats.sort((a, b) => a[0] - b[0]);
+      const inSweep = new Uint8Array(W * H);
+      for (const [, isRow, idx] of lineStats.slice(0, 8)) {
+        if (isRow) {
+          for (let c = 0; c < W; c++) {
+            const i = idx * W + c;
+            if (g[i] === UNKNOWN && !inSweep[i]) {
+              inSweep[i] = 1;
+              cells.push([rowUnknown[idx], i]);
+            }
+          }
+        } else {
+          for (let r = 0; r < H; r++) {
+            const i = r * W + idx;
+            if (g[i] === UNKNOWN && !inSweep[i]) {
+              inSweep[i] = 1;
+              cells.push([colUnknown[idx], i]);
+            }
+          }
+        }
       }
     }
     cells.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
@@ -568,10 +684,30 @@ function search(grid, W, H, rows, cols, dirtyRows, dirtyCols, depth) {
       return null;
     }
 
-    // Too many placements to enumerate: branch on the first unknown
-    // cell of the most constrained line, filled first.
-    const [br, bc] = pick.cells[0];
-    for (const v of [FILLED, EMPTY]) {
+    // Too many placements to enumerate: branch on the unknown cell
+    // of the most constrained line whose fill probability is farthest
+    // from a coin flip, trying its likelier value first. The
+    // probabilities come from the line's own clues (see
+    // lineMarginals); a cell the clues pin down to 90% filled is a
+    // far better guess than the line's first unknown cell.
+    const marg = lineMarginals(n, clues, known);
+    let br = -1;
+    let bc = -1;
+    let bestCertainty = -1;
+    let bestValue = FILLED;
+    for (const [r, c] of pick.cells) {
+      const p = pick.isRow ? marg[c] : marg[r];
+      const certainty = Math.abs(p - 0.5);
+      if (certainty > bestCertainty) {
+        bestCertainty = certainty;
+        br = r;
+        bc = c;
+        bestValue = p >= 0.5 ? FILLED : EMPTY;
+      }
+    }
+    if (br < 0) { br = pick.cells[0][0]; bc = pick.cells[0][1]; bestValue = FILLED; }
+    const otherValue = bestValue === FILLED ? EMPTY : FILLED;
+    for (const v of [bestValue, otherValue]) {
       const g2 = g.slice();
       g2[br * W + bc] = v;
       const solved = search(g2, W, H, rows, cols, [br], [bc], depth + 1);
@@ -585,22 +721,31 @@ function search(grid, W, H, rows, cols, dirtyRows, dirtyCols, depth) {
 
 // Work budget for one puzzle, in line solves: a fixed allowance plus an
 // amount that grows with the puzzle's area, so a large puzzle gets a
-// larger search than a small one while the whole set stays bounded.
+// larger search than a small one. The whole set shares one global
+// budget (TOTAL_WORK_LIMIT) as well: once it is spent, later puzzles
+// only get a small propagation-only allowance. This bounds the whole
+// run well inside the 60-second wall even if the drawn set is harder
+// than the practice set, because a timeout would score nothing.
+const TOTAL_WORK_LIMIT = 600000;
 function workLimitFor(W, H) {
-  return 120000 + 40 * W * H;
+  return 60000 + 20 * W * H;
 }
 
 function solvePuzzle(W, H, rows, cols) {
-  budget.used = 0;
-  budget.limit = workLimitFor(W, H);
+  // The work counter is global across the set and never resets, so
+  // the whole run stays inside TOTAL_WORK_LIMIT. A puzzle gets its
+  // own allowance, or only a small propagation-only allowance once
+  // the global budget is spent.
+  const remaining = TOTAL_WORK_LIMIT - budget.used;
+  const allowance = remaining > 0 ? Math.min(workLimitFor(W, H), remaining) : 5000;
+  budget.limit = budget.used + allowance;
   const empty = new Int8Array(W * H);
   const solved = search(empty, W, H, rows, cols, allRows(H), allCols(W), 0);
   if (solved !== null) return solved;
   // Budget out (or a contradictory puzzle, which the generator says
   // cannot happen): fall back to a plain propagation pass so the
   // answer is still format-valid, with the leftovers left empty.
-  budget.used = 0;
-  budget.limit = 20000;
+  budget.limit = budget.used + 5000;
   const g = new Int8Array(W * H);
   propagate(g, W, H, rows, cols, allRows(H), allCols(W));
   for (let i = 0; i < W * H; i++) if (g[i] === UNKNOWN) g[i] = EMPTY;
